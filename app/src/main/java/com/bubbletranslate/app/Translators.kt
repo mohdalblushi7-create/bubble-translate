@@ -5,6 +5,9 @@ import android.graphics.Rect
 import android.util.Base64
 import android.util.LruCache
 import com.google.mlkit.nl.languageid.LanguageIdentification
+import com.google.mlkit.nl.languageid.LanguageIdentificationOptions
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import com.google.mlkit.nl.translate.Translation
 import com.google.mlkit.nl.translate.Translator
 import com.google.mlkit.nl.translate.TranslatorOptions
@@ -52,7 +55,64 @@ object Http {
 data class VisionItem(val rect: Rect, val text: String, val translation: String)
 
 /** Routes to the selected engine and caches results so revisiting a chapter is instant. */
+/** The language Auto-detect has locked onto (null = not decided yet). Shown in the app. */
+object Detected {
+    internal val state = MutableStateFlow<String?>(null)
+    val lang: StateFlow<String?> = state
+}
+
 class TranslatorHub {
+    // ---- Auto-detect: figure out the exact language once, then lock it in ----
+    private val langId by lazy {
+        LanguageIdentification.getClient(LanguageIdentificationOptions.Builder().setConfidenceThreshold(0.3f).build())
+    }
+    private val votes = HashMap<String, Int>()
+    @Volatile private var locked: String? = null
+
+    fun resetDetection() = synchronized(votes) {
+        locked = null
+        votes.clear()
+        Detected.state.value = null
+    }
+
+    private fun lock(code: String) {
+        locked = code
+        Detected.state.value = code
+    }
+
+    private fun normalize(tag: String): String? = when {
+        tag == "und" || tag.contains("-Latn") -> null
+        tag.startsWith("zh") -> "zh-CN"
+        tag == "fil" -> "tl"
+        else -> tag.substringBefore('-')
+    }
+
+    /** Source language to send to the translator. With Auto, learns and locks the real language. */
+    private suspend fun autoSource(src: String, texts: List<String>, script: Script): String {
+        if (src != "auto") return src
+        Languages.googleCodeForScript(script)?.let { code ->
+            if (locked != code) synchronized(votes) { votes.clear(); lock(code) }
+            return code
+        }
+        if (script == Script.OTHER) return locked ?: "auto"   // OCR text is unreadable; can't detect from it
+        val joined = texts.joinToString(" ")
+        val letters = joined.count { it.isLetter() }
+        if (letters >= 12) {
+            val top = runCatching { langId.identifyPossibleLanguages(joined).await().maxByOrNull { it.confidence } }.getOrNull()
+            val code = top?.let { normalize(it.languageTag) }
+            if (top != null && code != null && top.confidence >= 0.5f) synchronized(votes) {
+                if (code == locked) votes.clear() else {
+                    val n = (votes[code] ?: 0) + 1
+                    votes[code] = n
+                    // First lock: one confident long sample or two agreeing ones. Switching later needs 3 in a row.
+                    val need = if (locked == null) (if (top.confidence >= 0.85f && letters >= 25) 1 else 2) else 3
+                    if (n >= need) { lock(code); votes.clear() }
+                }
+            }
+        }
+        return locked ?: "auto"
+    }
+
     private val cache = LruCache<String, String>(3000)
     private val google = GoogleFreeTranslator()
     private val deepl = DeepLTranslator()
@@ -76,13 +136,13 @@ class TranslatorHub {
             Engine.AI -> "AI:${Prefs.aiProvider}:${Prefs.model(Prefs.aiProvider)}:$useImages"
             else -> engine.name
         }
-        val hinted = hint(src, script)
+        val hinted = autoSource(src, texts, script)
         return cached("$tag|$hinted|$tgt|", texts) { idx ->
             val req = idx.map { texts[it] }
             when (engine) {
                 Engine.GOOGLE -> google.translate(req, hinted, tgt)
                 Engine.DEEPL -> deepl.translate(req, hinted, tgt)
-                Engine.OFFLINE -> offline.translate(req, src, tgt, script)
+                Engine.OFFLINE -> offline.translate(req, hinted, tgt, script)
                 Engine.AI -> if (useImages) ai.translateImages(idx.map { crops!![it] }, req, hinted, tgt, recentSnapshot())
                 else ai.translate(req, hinted, tgt, recentSnapshot())
             }
@@ -109,7 +169,8 @@ class TranslatorHub {
     }
 
     // If the user picked Auto but OCR already knows the script, tell the translator: more accurate.
-    private fun hint(src: String, script: Script) = if (src == "auto") Languages.googleCodeForScript(script) ?: src else src
+    private fun hint(src: String, script: Script) =
+        if (src == "auto") Languages.googleCodeForScript(script) ?: locked ?: src else src
 
     private suspend fun cached(
         prefix: String, texts: List<String>, rememberLines: Boolean = true, fetch: suspend (List<Int>) -> List<String>,

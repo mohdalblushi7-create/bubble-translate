@@ -146,7 +146,7 @@ class FloatingButton(
 ) {
     private val wm = ctx.getSystemService(WindowManager::class.java)
     private val density = ctx.resources.displayMetrics.density
-    private val sizePx = (50 * density).toInt()
+    private val sizePx = (56 * density).toInt()
     private var view: BubbleView? = null
     private lateinit var lp: WindowManager.LayoutParams
 
@@ -231,9 +231,17 @@ class FloatingButton(
         private var longPressed = false
         private val longPress = Runnable { longPressed = true; performHapticFeedback(HapticFeedbackConstants.LONG_PRESS); openApp() }
 
+        private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.CENTER
+            typeface = Typeface.create(Typeface.DEFAULT, 800, false)
+            textSize = 10 * density
+            letterSpacing = 0.06f
+        }
+
         override fun onDraw(canvas: Canvas) {
             val cx = width / 2f; val cy = height / 2f
             val r = width / 2f - 3 * density
+            val green = 0xFF1FA463.toInt()
             ring.style = Paint.Style.FILL
             ring.color = 0x33000000
             canvas.drawCircle(cx, cy + 1.5f * density, r, ring)            // soft shadow
@@ -242,15 +250,25 @@ class FloatingButton(
             if (!active) {
                 ring.style = Paint.Style.STROKE
                 ring.strokeWidth = 2 * density
-                ring.color = accent
+                ring.color = 0xFFB8BDC9.toInt()
                 canvas.drawCircle(cx, cy, r - density, ring)
             }
-            text.color = if (active) 0xFFFFFFFF.toInt() else accent
-            canvas.drawText("文A", cx, cy - (text.descent() + text.ascent()) / 2f, text)
+            // "文A" on top, a clear ON / OFF badge underneath.
+            text.textSize = 14 * density
+            text.color = if (active) 0xFFFFFFFF.toInt() else 0xFF6B7280.toInt()
+            canvas.drawText("文A", cx, cy - 2 * density, text)
+            val word = if (active) "ON" else "OFF"
+            val pillW = label.measureText(word) + 10 * density
+            val pillH = 13 * density
+            val top = cy + 3 * density
+            ring.style = Paint.Style.FILL
+            ring.color = if (active) green else 0xFFE5E7EB.toInt()
+            canvas.drawRoundRect(cx - pillW / 2, top, cx + pillW / 2, top + pillH, pillH / 2, pillH / 2, ring)
+            label.color = if (active) 0xFFFFFFFF.toInt() else 0xFF4B5563.toInt()
+            canvas.drawText(word, cx, top + pillH / 2 - (label.descent() + label.ascent()) / 2, label)
             if (busy) {
-                ring.style = Paint.Style.FILL
                 ring.color = if (active) 0xFFFFFFFF.toInt() else accent
-                canvas.drawCircle(cx + r * 0.62f, cy - r * 0.62f, 4 * density, ring)
+                canvas.drawCircle(cx + r * 0.66f, cy - r * 0.66f, 3.5f * density, ring)
             }
         }
 

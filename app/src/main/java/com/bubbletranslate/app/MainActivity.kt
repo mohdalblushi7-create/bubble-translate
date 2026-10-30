@@ -132,6 +132,7 @@ class MainActivity : ComponentActivity() {
 private fun Screen(tick: Int, onStart: () -> Unit) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val running by TranslatorService.running.collectAsState()
+    val detected by Detected.lang.collectAsState()
     val active by TranslatorService.active.collectAsState()
 
     var src by remember { mutableStateOf(Prefs.sourceLang) }
@@ -266,7 +267,8 @@ private fun Screen(tick: Int, onStart: () -> Unit) {
                 when {
                     src != "auto" && Languages.byCode(src).script == Script.OTHER && !anyScript ->
                         "Your phone can't read this alphabet by itself. Switch the engine to AI so it reads the bubbles as pictures."
-                    src == "auto" -> "Tip: choosing the exact language (e.g. Vietnamese) is faster and more accurate than Auto-detect."
+                    src == "auto" && detected != null -> "✓ Detected: ${Languages.nameOf(detected!!)}. Locked in for accurate translations."
+                    src == "auto" -> "Auto-detect works out the language from the first few bubbles, then locks it in."
                     else -> if (anyScript) "Any language works: the AI reads each bubble as a picture."
                     else "For languages with accents or other alphabets, the AI engine reads text most accurately."
                 }

@@ -42,6 +42,9 @@ object Languages {
 
     val targets: List<Lang> get() = all
 
+    fun nameOf(code: String): String = all.firstOrNull { it.code == code }?.name
+        ?: java.util.Locale.forLanguageTag(code).getDisplayLanguage(java.util.Locale.ENGLISH).ifBlank { code }
+
     fun byCode(code: String): Lang =
         if (code == "auto") AUTO else all.firstOrNull { it.code == code } ?: all.first()
 

@@ -97,6 +97,7 @@ class Pipeline(
     fun settingsChanged() {
         resetState()
         ocr.resetAuto()
+        hub.resetDetection()
         if (active) scheduleCheck(Prefs.speed.settleMs)
     }
 
@@ -104,7 +105,7 @@ class Pipeline(
         engine.removeCallbacks(check)
         scope.cancel()
         lastImage?.close(); lastImage = null
-        ocr.close(); hub.close()
+        ocr.close(); hub.close(); hub.resetDetection()
     }
 
     // ------------------------------------------------------------------ frame analysis
