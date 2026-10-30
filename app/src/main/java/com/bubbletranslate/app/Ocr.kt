@@ -85,39 +85,50 @@ class OcrEngine {
         val current = autoScript
         if (current != null) {
             val t = client(current).process(image).await()
-            val native = Languages.nativeCount(t.text, current)
-            val looksRight = current == Script.LATIN || native >= 2 || t.text.length < 6
+            val looksRight = current == Script.LATIN || t.text.count { it.isLetter() } < 8 || share(t.text, current) >= 0.35f
             misses = if (looksRight) 0 else misses + 1
-            // Only re-detect the language after a few frames clearly in another script (keeps every scan to 1 pass).
+            // Re-detect only after a few frames that clearly don't match (keeps every normal scan to 1 pass).
             if (misses < 3) return@coroutineScope OcrResult(toBlocks(t, current), current)
             misses = 0
         }
 
+        // Probe: run every reader once and pick the script that makes up most of what it read.
+        // Ratios, not raw counts: a Vietnamese page can produce a few stray "Chinese" characters.
         val ko = async { client(Script.KOREAN).process(image).await() }
         val ja = async { client(Script.JAPANESE).process(image).await() }
         val zh = async { client(Script.CHINESE).process(image).await() }
-        val k = ko.await()
-        val j = ja.await()
-        val c = zh.await()
+        val la = async { client(Script.LATIN).process(image).await() }
+        val k = ko.await(); val j = ja.await(); val c = zh.await(); val l = la.await()
+
         val hangul = k.text.count(Languages::isHangul)
         val kana = j.text.count(Languages::isKana)
         val han = c.text.count(Languages::isHan)
+        val kShare = share(k.text, Script.KOREAN)
+        val jShare = share(j.text, Script.JAPANESE)
+        val cShare = share(c.text, Script.CHINESE)
 
         val script = when {
-            hangul >= 2 && hangul >= kana -> Script.KOREAN
-            kana >= 2 -> Script.JAPANESE
-            han >= 2 -> Script.CHINESE
+            hangul >= 4 && kShare >= 0.4f && kShare >= jShare && kShare >= cShare -> Script.KOREAN
+            kana >= 3 && jShare >= 0.4f -> Script.JAPANESE
+            han >= 4 && cShare >= 0.5f -> Script.CHINESE
             else -> Script.LATIN
         }
-        if (hangul + kana + han >= 2 || j.text.length >= 12) autoScript = script
+        val totalLetters = l.text.count { it.isLetter() } + hangul + kana + han
+        if (totalLetters >= 15) autoScript = script        // only lock once there was enough text to judge
         val text = when (script) {
             Script.KOREAN -> k
             Script.JAPANESE -> j
             Script.CHINESE -> c
-            // Latin pages (Vietnamese, Spanish, English...): the dedicated Latin model keeps accents far better.
-            else -> client(Script.LATIN).process(image).await()
+            else -> l
         }
         OcrResult(toBlocks(text, script), script)
+    }
+
+    /** Fraction of the letters in [text] that belong to [script]. */
+    private fun share(text: String, script: Script): Float {
+        val letters = text.count { it.isLetter() }
+        if (letters == 0) return 0f
+        return Languages.nativeCount(text, script).toFloat() / letters
     }
 
     private fun toBlocks(t: Text, script: Script): List<OcrBlock> {

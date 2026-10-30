@@ -87,30 +87,37 @@ class TranslatorHub {
         else -> tag.substringBefore('-')
     }
 
-    /** Source language to send to the translator. With Auto, learns and locks the real language. */
+    /**
+     * Source language to send to the translator when the user chose Auto.
+     * CJK pages: the OCR script tells us the language reliably. Latin-alphabet pages (Vietnamese, Spanish...):
+     * Google and DeepL detect the language themselves from the whole batch, which is more robust than guessing
+     * from OCR text that may have lost its accents - so they get "auto". The on-device detector is only used to
+     * show "Detected: ..." and to brief the AI / offline engine, and it needs 3 confident, agreeing samples.
+     */
     private suspend fun autoSource(src: String, texts: List<String>, script: Script): String {
         if (src != "auto") return src
         Languages.googleCodeForScript(script)?.let { code ->
             if (locked != code) synchronized(votes) { votes.clear(); lock(code) }
             return code
         }
-        if (script == Script.OTHER) return locked ?: "auto"   // OCR text is unreadable; can't detect from it
-        val joined = texts.joinToString(" ")
-        val letters = joined.count { it.isLetter() }
-        if (letters >= 12) {
-            val top = runCatching { langId.identifyPossibleLanguages(joined).await().maxByOrNull { it.confidence } }.getOrNull()
-            val code = top?.let { normalize(it.languageTag) }
-            if (top != null && code != null && top.confidence >= 0.5f) synchronized(votes) {
-                if (code == locked) votes.clear() else {
-                    val n = (votes[code] ?: 0) + 1
-                    votes[code] = n
-                    // First lock: one confident long sample or two agreeing ones. Switching later needs 3 in a row.
-                    val need = if (locked == null) (if (top.confidence >= 0.85f && letters >= 25) 1 else 2) else 3
-                    if (n >= need) { lock(code); votes.clear() }
+        if (script == Script.LATIN) {
+            val joined = texts.joinToString(" ")
+            if (joined.count { it.isLetter() } >= 20) {
+                val top = runCatching { langId.identifyPossibleLanguages(joined).await().maxByOrNull { it.confidence } }.getOrNull()
+                val code = top?.let { normalize(it.languageTag) }
+                if (top != null && code != null && top.confidence >= 0.75f) synchronized(votes) {
+                    if (code == locked) votes.clear() else {
+                        val n = (votes[code] ?: 0) + 1
+                        votes.clear(); votes[code] = n           // must be consecutive agreeing samples
+                        if (n >= 3) { lock(code); votes.clear() }
+                    }
                 }
             }
         }
-        return locked ?: "auto"
+        return when (Prefs.engine) {
+            Engine.GOOGLE, Engine.DEEPL -> "auto"
+            else -> locked ?: "auto"
+        }
     }
 
     private val cache = LruCache<String, String>(3000)
@@ -170,7 +177,7 @@ class TranslatorHub {
 
     // If the user picked Auto but OCR already knows the script, tell the translator: more accurate.
     private fun hint(src: String, script: Script) =
-        if (src == "auto") Languages.googleCodeForScript(script) ?: locked ?: src else src
+        if (src == "auto") Languages.googleCodeForScript(script) ?: src else src
 
     private suspend fun cached(
         prefix: String, texts: List<String>, rememberLines: Boolean = true, fetch: suspend (List<Int>) -> List<String>,

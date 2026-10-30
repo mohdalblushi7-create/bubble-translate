@@ -85,6 +85,9 @@ class Pipeline(
         active = a
         resetState()
         if (a) {
+            // Fresh start: re-detect the language (you may have switched from a manhwa to a manga).
+            ocr.resetAuto()
+            hub.resetDetection()
             scheduleCheck(Prefs.speed.settleMs)
             val source = Languages.byCode(Prefs.sourceLang)
             scope.launch { runCatching { hub.prewarm() } }
