@@ -61,6 +61,7 @@ class Pipeline(
     private var hiddenForScroll = false
     private var lastErrorAt = 0L
     private var active = false
+    private var lastBoostKey = ""
 
     private val check = Runnable { onTimer() }
 
@@ -196,6 +197,7 @@ class Pipeline(
             return   // still scrolling: only re-scan every scrollOcrMs
         }
         val bmp = try { ImageUtil.toBitmap(img, capW, capH) } catch (e: Exception) { return }
+        val still = sinceMotion >= 400      // page isn't moving: safe to read text right at the screen edges
         dirty = false
         ocrBusy = true
         lastOcrAt = now
@@ -211,7 +213,7 @@ class Pipeline(
                     engine.post { onVision(gen, capOffset, items, bmp) }
                 } else {
                     val res = ocr.recognize(bmp, source)
-                    engine.post { onOcr(gen, capOffset, res, bmp) }
+                    engine.post { onOcr(gen, capOffset, res, bmp, still) }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -227,30 +229,51 @@ class Pipeline(
         }
     }
 
-    private fun onOcr(gen: Int, capOffset: Float, res: OcrResult, bmp: Bitmap) {
+    private fun onOcr(gen: Int, capOffset: Float, res: OcrResult, bmp: Bitmap, still: Boolean) {
         ocrBusy = false
         if (gen != generation || !active) {
             bmp.recycle(); setBusy(); maybeStartOcr(SystemClock.uptimeMillis()); return
         }
         val cjk = res.script == Script.JAPANESE || res.script == Script.CHINESE
-        val blocks = OcrEngine.mergeBlocks(res.blocks, cjk)
+        processBlocks(OcrEngine.mergeBlocks(res.blocks, cjk), res.script, capOffset, bmp, still, gen)
+
+        // Small-text pass: when the page is standing still (page-format manga shrunk to fit the phone),
+        // re-read it zoomed in 2x, tile by tile, to catch the small bubbles the first pass missed.
+        val key = "$gen:${capOffset.toInt()}"
+        if (still && Prefs.boostSmallText && key != lastBoostKey) {
+            lastBoostKey = key
+            ocrBusy = true
+            setBusy()
+            scope.launch {
+                val extra = try { ocr.recognizeTiles(bmp, res.script) } catch (e: CancellationException) { throw e } catch (e: Throwable) { emptyList() }
+                engine.post {
+                    ocrBusy = false
+                    if (gen == generation && active) processBlocks(OcrEngine.mergeBlocks(extra, cjk), res.script, capOffset, bmp, true, gen)
+                    bmp.recycle()
+                    setBusy()
+                    maybeStartOcr(SystemClock.uptimeMillis())
+                }
+            }
+            return
+        }
+        bmp.recycle()
+        setBusy()
+        maybeStartOcr(SystemClock.uptimeMillis())
+    }
+
+    private fun processBlocks(blocks: List<OcrBlock>, script: Script, capOffset: Float, bmp: Bitmap, still: Boolean, gen: Int) {
         val fresh = ArrayList<TextBox>()
         val crops = ArrayList<Bitmap>()
         val wantCrops = hub.wantsImages
         for (b in blocks) {
             val text = b.text.trim()
-            if (!meaningful(text, res.script, wantCrops)) continue
-            val box = accept(b.rect, text, capOffset, bmp, b.lineSize / capScale) ?: continue
+            if (!meaningful(text, script, wantCrops)) continue
+            val box = accept(b.rect, text, capOffset, bmp, b.lineSize / capScale, still) ?: continue
+            boxes += box          // add immediately so overlapping blocks in this same batch are skipped
             fresh += box
             if (wantCrops) crops += crop(bmp, b.rect)
         }
-        bmp.recycle()
-        if (fresh.isNotEmpty()) {
-            boxes += fresh
-            translate(fresh, gen, res.script, if (wantCrops) crops else null)
-        }
-        setBusy()
-        maybeStartOcr(SystemClock.uptimeMillis())
+        if (fresh.isNotEmpty()) translate(fresh, gen, script, if (wantCrops) crops else null)
     }
 
     private fun onVision(gen: Int, capOffset: Float, items: List<VisionItem>, bmp: Bitmap) {
@@ -262,7 +285,7 @@ class Pipeline(
         for (item in items) {
             if (item.translation.equals(item.text.trim(), ignoreCase = true)) continue
             val lineGuess = (item.rect.height() / capScale / max(1, item.translation.length / 18 + 1)).coerceIn(14f, 60f)
-            val box = accept(item.rect, item.text.ifBlank { item.translation }, capOffset, bmp, lineGuess) ?: continue
+            val box = accept(item.rect, item.text.ifBlank { item.translation }, capOffset, bmp, lineGuess, true) ?: continue
             box.translation = item.translation
             TextFit.fit(ctx, box, item.translation, screenW)
             boxes += box
@@ -275,9 +298,11 @@ class Pipeline(
     }
 
     /** Filters a detected region and turns it into a [TextBox] in content coordinates, or null. */
-    private fun accept(capRect: Rect, text: String, capOffset: Float, bmp: Bitmap, lineSize: Float): TextBox? {
-        val edge = (capH * 0.025f).toInt()
-        if (capRect.top < edge || capRect.bottom > capH - edge) return null      // probably cut off; wait for it
+    private fun accept(capRect: Rect, text: String, capOffset: Float, bmp: Bitmap, lineSize: Float, still: Boolean): TextBox? {
+        // While scrolling, text touching the top/bottom edge is probably cut off - wait for it to come fully
+        // into view. On a still page (page-format manga) accept it: it won't move.
+        val edge = if (still) 2 else (capH * 0.025f).toInt()
+        if (capRect.top < edge || capRect.bottom > capH - edge) return null
         if (capRect.height() < 6 || capRect.width() < 6) return null
         val s = 1f / capScale
         val screen = RectF(capRect.left * s, capRect.top * s, capRect.right * s, capRect.bottom * s)
@@ -314,18 +339,25 @@ class Pipeline(
         }
     }
 
+    /**
+     * True when [r] is a bubble we already handle. Compared against each box's original text area (tight),
+     * and against its enlarged drawn box only when that box almost fully covers [r] - so a widened
+     * translation next to a small neighbouring bubble no longer hides that neighbour.
+     */
     private fun overlapsExisting(r: RectF): Boolean {
         val area = r.width() * r.height()
+        if (area <= 0f) return true
         for (b in boxes) {
-            val o = b.drawRect
-            val iw = minOf(r.right, o.right) - maxOf(r.left, o.left)
-            val ih = minOf(r.bottom, o.bottom) - maxOf(r.top, o.top)
-            if (iw <= 0 || ih <= 0) continue
-            val inter = iw * ih
-            val minArea = minOf(area, o.width() * o.height())
-            if (minArea <= 0f || inter > minArea * 0.25f) return true
+            if (inter(r, b.rect) > minOf(area, b.rect.width() * b.rect.height()) * 0.25f) return true
+            if (b.layout != null && inter(r, b.drawRect) > area * 0.7f) return true
         }
         return false
+    }
+
+    private fun inter(a: RectF, o: RectF): Float {
+        val iw = minOf(a.right, o.right) - maxOf(a.left, o.left)
+        val ih = minOf(a.bottom, o.bottom) - maxOf(a.top, o.top)
+        return if (iw <= 0 || ih <= 0) 0f else iw * ih
     }
 
     private fun norm(s: String) = s.lowercase().filter { it.isLetterOrDigit() }

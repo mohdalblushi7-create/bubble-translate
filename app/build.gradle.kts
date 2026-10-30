@@ -12,8 +12,8 @@ android {
         applicationId = "com.bubbletranslate.app"
         minSdk = 30
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3"
+        versionCode = 5
+        versionName = "1.4"
         // Galaxy S24 Ultra (and every modern phone) is 64-bit ARM: keeps the APK small.
         ndk { abiFilters += listOf("arm64-v8a") }
     }

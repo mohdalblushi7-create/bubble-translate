@@ -124,6 +124,50 @@ class OcrEngine {
         OcrResult(toBlocks(text, script), script)
     }
 
+    /**
+     * Reads the frame zoomed in 1.8x, in 4 overlapping tiles. ML Kit misses text that is only ~10 px tall
+     * (a whole manga page shrunk onto a phone screen); zoomed in it becomes readable.
+     * Returns blocks in full-frame coordinates. Blocks cut by an inner tile seam are dropped (the
+     * overlapping neighbour tile sees them whole).
+     */
+    suspend fun recognizeTiles(bmp: Bitmap, script: Script): List<OcrBlock> {
+        val s = if (script == Script.OTHER) Script.LATIN else script
+        val recognizer = client(s)
+        val w = bmp.width; val h = bmp.height
+        val ox = (w * 0.12f).toInt(); val oy = (h * 0.08f).toInt()
+        val tw = w / 2 + ox; val th = h / 2 + oy
+        val out = ArrayList<OcrBlock>()
+        for (row in 0..1) for (col in 0..1) {
+            val x = if (col == 0) 0 else w - tw
+            val y = if (row == 0) 0 else h - th
+            val tile = Bitmap.createBitmap(bmp, x, y, tw, th)
+            val big = Bitmap.createScaledBitmap(tile, (tw * ZOOM).toInt(), (th * ZOOM).toInt(), true)
+            tile.recycle()
+            val text = try { recognizer.process(InputImage.fromBitmap(big, 0)).await() } finally { big.recycle() }
+            for (b in toBlocks(text, script)) {
+                val r = Rect(x + (b.rect.left / ZOOM).toInt(), y + (b.rect.top / ZOOM).toInt(), x + (b.rect.right / ZOOM).toInt(), y + (b.rect.bottom / ZOOM).toInt())
+                val seam = 3
+                val cutRight = col == 0 && r.right >= x + tw - seam
+                val cutLeft = col == 1 && r.left <= x + seam
+                val cutBottom = row == 0 && r.bottom >= y + th - seam
+                val cutTop = row == 1 && r.top <= y + seam
+                if (cutRight || cutLeft || cutBottom || cutTop) continue
+                // Same bubble seen by two overlapping tiles: keep one.
+                if (out.any { o -> overlapShare(o.rect, r) > 0.5f }) continue
+                out += OcrBlock(r, b.text, b.lineSize / ZOOM, b.vertical)
+            }
+        }
+        return out
+    }
+
+    private fun overlapShare(a: Rect, b: Rect): Float {
+        val iw = minOf(a.right, b.right) - maxOf(a.left, b.left)
+        val ih = minOf(a.bottom, b.bottom) - maxOf(a.top, b.top)
+        if (iw <= 0 || ih <= 0) return 0f
+        val minArea = minOf(a.width() * a.height(), b.width() * b.height()).coerceAtLeast(1)
+        return iw.toFloat() * ih / minArea
+    }
+
     /** Fraction of the letters in [text] that belong to [script]. */
     private fun share(text: String, script: Script): Float {
         val letters = text.count { it.isLetter() }
@@ -150,6 +194,8 @@ class OcrEngine {
     }
 
     companion object {
+        private const val ZOOM = 1.8f
+
         fun joinLines(lines: List<String>, cjk: Boolean): String {
             val sb = StringBuilder()
             for (l in lines) {

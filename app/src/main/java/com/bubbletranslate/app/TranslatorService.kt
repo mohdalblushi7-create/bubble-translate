@@ -131,8 +131,7 @@ class TranslatorService : Service() {
         val bounds = getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
         val sw = bounds.width()
         val sh = bounds.height()
-        // ~1080p is plenty for OCR and keeps every frame cheap.
-        val scale = min(1f, 1080f / min(sw, sh))
+                val scale = min(1f, 1440f / min(sw, sh))   // full resolution on S24 Ultra: small text stays readable
         val cw = ((sw * scale).roundToInt() / 2) * 2
         val ch = ((sh * scale).roundToInt() / 2) * 2
         val dpi = resources.displayMetrics.densityDpi

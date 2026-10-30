@@ -144,6 +144,7 @@ private fun Screen(tick: Int, onStart: () -> Unit) {
     var scale by remember { mutableStateOf(Prefs.textScale) }
     var speed by remember { mutableStateOf(Prefs.speed) }
     var hideScroll by remember { mutableStateOf(Prefs.hideWhileScrolling) }
+    var boostSmall by remember { mutableStateOf(Prefs.boostSmallText) }
     var skipStatus by remember { mutableStateOf(Prefs.skipStatusBar) }
     var useA11y by remember { mutableStateOf(Prefs.useA11yOverlay) }
 
@@ -364,6 +365,13 @@ private fun Screen(tick: Int, onStart: () -> Unit) {
                 "Translations normally follow the page as you scroll. Turn this on to hide them until you stop.",
                 hideScroll,
             ) { hideScroll = it; Prefs.hideWhileScrolling = it }
+            Divider()
+            ToggleRow(
+                "Find small text",
+                "When the page stops moving, reads it again zoomed in to catch small bubbles. Great for page-style " +
+                    "manga shrunk to fit the screen. Takes about a second on still pages.",
+                boostSmall,
+            ) { boostSmall = it; Prefs.boostSmallText = it }
             Divider()
             ToggleRow("Ignore status bar", "Don't translate the clock/notification area.", skipStatus) {
                 skipStatus = it; Prefs.skipStatusBar = it

@@ -96,6 +96,11 @@ object Prefs {
     val readsAnyScript: Boolean
         get() = engine == Engine.AI && (aiReadImages || visionActive)
 
+    /** Second, zoomed-in pass on still pages to find small text (page-format manga). */
+    var boostSmallText: Boolean
+        get() = bool("boost_small", true)
+        set(v) = putBool("boost_small", v)
+
     var bubbleStyle: BubbleStyle
         get() = enumOf("style", BubbleStyle.AUTO)
         set(v) = putStr("style", v.name)
