@@ -1,0 +1,6 @@
+<resources>
+    <string name="app_name">Bubble Translate</string>
+    <string name="tile_label">Translate screen</string>
+    <string name="a11y_label">Bubble Translate overlay</string>
+    <string name="a11y_desc">Lets Bubble Translate draw fully opaque translation boxes that you can still scroll through. It does not read or collect any content from your screen through accessibility.</string>
+</resources>
