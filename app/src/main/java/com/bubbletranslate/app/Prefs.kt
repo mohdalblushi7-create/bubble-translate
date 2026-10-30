@@ -3,10 +3,10 @@ package com.bubbletranslate.app
 import android.content.Context
 import android.content.SharedPreferences
 
-enum class Engine(val label: String) { GOOGLE("Google"), OFFLINE("Offline"), AI("AI") }
+enum class Engine(val label: String) { GOOGLE("Google"), DEEPL("DeepL"), OFFLINE("Offline"), AI("AI") }
 
 enum class AiProvider(val label: String, val defaultModel: String) {
-    GEMINI("Gemini", "gemini-2.5-flash"),
+    GEMINI("Gemini", "gemini-2.5-flash-lite"),
     OPENAI("OpenAI", "gpt-4.1-mini"),
     CLAUDE("Claude", "claude-haiku-4-5"),
     CUSTOM("Custom", "deepseek/deepseek-chat"),
@@ -26,6 +26,15 @@ object Prefs {
     fun init(ctx: Context) {
         if (!::sp.isInitialized) {
             sp = ctx.applicationContext.getSharedPreferences("bt_settings", Context.MODE_PRIVATE)
+            migrate()
+        }
+    }
+
+    private fun migrate() {
+        if (sp.getInt("schema", 1) < 2) {
+            // v1 default was the slower gemini-2.5-flash; move untouched/old defaults to the faster Flash-Lite.
+            if (sp.getString("model_GEMINI", null) == "gemini-2.5-flash") sp.edit().remove("model_GEMINI").apply()
+            sp.edit().putInt("schema", 2).apply()
         }
     }
 
@@ -61,6 +70,10 @@ object Prefs {
     fun model(p: AiProvider): String = str("model_${p.name}", p.defaultModel).ifBlank { p.defaultModel }
     fun setModel(p: AiProvider, v: String) = putStr("model_${p.name}", v.trim())
 
+    var deeplKey: String
+        get() = str("deepl_key", "")
+        set(v) = putStr("deepl_key", v.trim())
+
     var customUrl: String
         get() = str("custom_url", "https://openrouter.ai/api/v1")
         set(v) = putStr("custom_url", v.trim())
@@ -68,6 +81,20 @@ object Prefs {
     var aiVision: Boolean
         get() = bool("ai_vision", false)
         set(v) = putBool("ai_vision", v)
+
+    /** AI engine reads a picture of each bubble (fixes OCR mistakes, works for any language). */
+    var aiReadImages: Boolean
+        get() = bool("ai_images", true)
+        set(v) = putBool("ai_images", v)
+
+    /** With the AI engine, show Google's quick translation first, then replace it. */
+    var instantPreview: Boolean
+        get() = bool("instant_preview", true)
+        set(v) = putBool("instant_preview", v)
+
+    /** On-device OCR can't read every script; these modes let the AI read the image instead. */
+    val readsAnyScript: Boolean
+        get() = engine == Engine.AI && (aiReadImages || visionActive)
 
     var bubbleStyle: BubbleStyle
         get() = enumOf("style", BubbleStyle.AUTO)

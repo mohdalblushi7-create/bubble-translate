@@ -149,7 +149,11 @@ private fun Screen(tick: Int, onStart: () -> Unit) {
     // Re-checked every time you come back to the app (tick changes in onResume).
     val overlayOk = remember(tick) { Settings.canDrawOverlays(ctx) }
     val a11yOn = remember(tick) { OverlayA11yService.instance != null }
+    var readImages by remember { mutableStateOf(Prefs.aiReadImages) }
+    var preview by remember { mutableStateOf(Prefs.instantPreview) }
     val visionOn = engine == Engine.AI && vision && provider == AiProvider.GEMINI
+    // The AI can read any script from the picture; on-device OCR only reads some.
+    val anyScript = engine == Engine.AI && (readImages || visionOn)
 
     Column(
         Modifier
@@ -243,7 +247,7 @@ private fun Screen(tick: Int, onStart: () -> Unit) {
         // ---------------------------------------------------------------- languages
         Card(title = "Languages") {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                LangPicker("From", src, Languages.sources(visionOn), Modifier.weight(1f)) {
+                LangPicker("From", src, Languages.sources(anyScript), Modifier.weight(1f)) {
                     src = it; Prefs.sourceLang = it
                 }
                 TextButton(
@@ -257,10 +261,16 @@ private fun Screen(tick: Int, onStart: () -> Unit) {
                 ) { Text("⇄", fontSize = 20.sp) }
                 LangPicker("To", tgt, Languages.targets, Modifier.weight(1f)) { tgt = it; Prefs.targetLang = it }
             }
-            if (src != "auto" && Languages.byCode(src).script == Script.OTHER && !visionOn) {
-                Spacer(Modifier.height(6.dp))
-                Hint("On-device text reading doesn't support this language; Auto-detect will be used. Gemini vision mode can read it.")
-            }
+            Spacer(Modifier.height(8.dp))
+            Hint(
+                when {
+                    src != "auto" && Languages.byCode(src).script == Script.OTHER && !anyScript ->
+                        "Your phone can't read this alphabet by itself. Switch the engine to AI so it reads the bubbles as pictures."
+                    src == "auto" -> "Tip: choosing the exact language (e.g. Vietnamese) is faster and more accurate than Auto-detect."
+                    else -> if (anyScript) "Any language works: the AI reads each bubble as a picture."
+                    else "For languages with accents or other alphabets, the AI engine reads text most accurately."
+                }
+            )
         }
 
         // ---------------------------------------------------------------- engine
@@ -269,24 +279,44 @@ private fun Screen(tick: Int, onStart: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             Hint(
                 when (engine) {
-                    Engine.GOOGLE -> "Google Translate. Fast and free, no key needed. Needs internet."
+                    Engine.GOOGLE -> "Google Translate. Fast and free, no key needed. Accuracy depends on how well your phone " +
+                        "reads the text, so accents (Vietnamese) and stylised fonts can come out wrong."
+                    Engine.DEEPL -> "DeepL: very natural, human-sounding translations. Needs a free DeepL API key " +
+                        "(500,000 characters a month)."
                     Engine.OFFLINE -> "On-device Google ML Kit. Works without internet and is the fastest. Quality is lower. " +
                         "Each language model (~30 MB) downloads the first time you use it."
-                    Engine.AI -> "Your own AI key. Natural, context-aware translations that keep names and tone consistent " +
-                        "between bubbles. A bit slower."
+                    Engine.AI -> "Best quality, any language. The AI reads each bubble itself, so OCR mistakes don't matter. " +
+                        "Fastest with Gemini Flash-Lite (free key)."
                 }
             )
+            if (engine == Engine.DEEPL) {
+                Spacer(Modifier.height(12.dp))
+                DeepLFields()
+            }
             if (engine == Engine.AI) {
                 Spacer(Modifier.height(14.dp))
                 Segmented(AiProvider.entries, provider, { it.label }) { provider = it; Prefs.aiProvider = it }
                 Spacer(Modifier.height(10.dp))
                 key(provider) { AiFields(provider) }
+                Divider()
+                ToggleRow(
+                    "Read bubbles as pictures",
+                    "Sends a small picture of each bubble to the AI so it reads the text itself. Fixes lost accents " +
+                        "and works for any language and alphabet. Recommended.",
+                    readImages,
+                ) { readImages = it; Prefs.aiReadImages = it }
+                Divider()
+                ToggleRow(
+                    "Instant preview",
+                    "Shows Google's translation immediately, then swaps in the AI's better one a moment later.",
+                    preview,
+                ) { preview = it; Prefs.instantPreview = it }
                 if (provider == AiProvider.GEMINI) {
                     Divider()
                     ToggleRow(
-                        "Vision mode",
-                        "Gemini reads the screenshot itself instead of on-device OCR. Better for vertical, stylised or " +
-                            "handwritten text and any language. Slower (1–3 s per screen) and uses more of your quota.",
+                        "Full-screen vision mode",
+                        "Gemini finds and reads all text in the whole screenshot. Only needed if bubbles are being missed. " +
+                            "Slowest option (1–3 s per screen).",
                         vision,
                     ) { vision = it; Prefs.aiVision = it }
                 }
@@ -404,6 +434,41 @@ private fun AiFields(p: AiProvider) {
     }
 }
 
+@Composable
+private fun DeepLFields() {
+    val scope = rememberCoroutineScope()
+    val uri = LocalUriHandler.current
+    var key by remember { mutableStateOf(Prefs.deeplKey) }
+    var show by remember { mutableStateOf(false) }
+    var testing by remember { mutableStateOf(false) }
+    var result by remember { mutableStateOf<String?>(null) }
+    Field(
+        value = key, label = "DeepL API key",
+        onChange = { key = it; Prefs.deeplKey = it },
+        secret = !show,
+        trailing = { TextButton(onClick = { show = !show }) { Text(if (show) "Hide" else "Show", fontSize = 13.sp) } },
+    )
+    Spacer(Modifier.height(8.dp))
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        TextButton(onClick = { runCatching { uri.openUri("https://www.deepl.com/pro-api") } }) { Text("Get a free key") }
+        Spacer(Modifier.weight(1f))
+        OutlinedButton(
+            onClick = {
+                testing = true; result = null
+                scope.launch {
+                    result = runCatching { "✓ " + DeepLTranslator().test(Prefs.targetLang) }
+                        .getOrElse { "✗ " + (it.message ?: "Failed") }
+                    testing = false
+                }
+            },
+            enabled = !testing,
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, Line),
+        ) { Text(if (testing) "Testing…" else "Test key", color = Ink) }
+    }
+    result?.let { Text(it, fontSize = 13.sp, color = if (it.startsWith("✓")) Good else Color(0xFFD14343)) }
+}
+
 // ============================================================================ building blocks
 
 @Composable
@@ -450,7 +515,7 @@ private fun <T> Segmented(options: List<T>, selected: T, label: (T) -> String, o
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    label(o), fontSize = 13.sp, textAlign = TextAlign.Center, maxLines = 1,
+                    label(o), fontSize = if (options.size > 4) 12.sp else 13.sp, textAlign = TextAlign.Center, maxLines = 1,
                     fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
                     color = if (sel) Accent else Muted,
                 )

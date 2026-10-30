@@ -25,6 +25,8 @@ class TextBox(
     val fg: Int,
 ) {
     var translation: String? = null
+    /** True once the final (non-preview) translation has arrived. */
+    var final: Boolean = false
     var drawRect: RectF = RectF(rect)
     var layout: StaticLayout? = null
     var bornAt: Long = 0L
@@ -128,6 +130,7 @@ object TextFit {
     fun padding(ctx: Context) = 4f * ctx.resources.displayMetrics.density
 
     fun fit(ctx: Context, box: TextBox, text: String, screenW: Int) {
+        val firstTime = box.layout == null
         val dm = ctx.resources.displayMetrics
         val scale = Prefs.textScale
         val pad = padding(ctx)
@@ -164,7 +167,7 @@ object TextFit {
         }
         box.drawRect = r
         box.layout = layout
-        box.bornAt = SystemClock.uptimeMillis()
+        if (firstTime) box.bornAt = SystemClock.uptimeMillis()   // fade in once; preview -> final swaps instantly
     }
 
     private fun largestFitting(

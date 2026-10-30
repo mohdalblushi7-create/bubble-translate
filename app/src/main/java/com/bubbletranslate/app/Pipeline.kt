@@ -84,7 +84,12 @@ class Pipeline(
         if (a == active) return
         active = a
         resetState()
-        if (a) scheduleCheck(Prefs.speed.settleMs)
+        if (a) {
+            scheduleCheck(Prefs.speed.settleMs)
+            val source = Languages.byCode(Prefs.sourceLang)
+            scope.launch { runCatching { hub.prewarm() } }
+            scope.launch { runCatching { ocr.warmUp(source) } }
+        }
         else main.post { button.setBusy(false) }
     }
 
@@ -226,16 +231,19 @@ class Pipeline(
         val cjk = res.script == Script.JAPANESE || res.script == Script.CHINESE
         val blocks = OcrEngine.mergeBlocks(res.blocks, cjk)
         val fresh = ArrayList<TextBox>()
+        val crops = ArrayList<Bitmap>()
+        val wantCrops = hub.wantsImages
         for (b in blocks) {
             val text = b.text.trim()
-            if (!meaningful(text, res.script)) continue
+            if (!meaningful(text, res.script, wantCrops)) continue
             val box = accept(b.rect, text, capOffset, bmp, b.lineSize / capScale) ?: continue
             fresh += box
+            if (wantCrops) crops += crop(bmp, b.rect)
         }
         bmp.recycle()
         if (fresh.isNotEmpty()) {
             boxes += fresh
-            translate(fresh, gen, res.script)
+            translate(fresh, gen, res.script, if (wantCrops) crops else null)
         }
         setBusy()
         maybeStartOcr(SystemClock.uptimeMillis())
@@ -278,8 +286,22 @@ class Pipeline(
         return TextBox(content, text, lineSize, bg, fg)
     }
 
-    private fun meaningful(text: String, script: Script): Boolean {
+    /** Cuts one bubble out of the screenshot (with a little margin) for the AI to read. */
+    private fun crop(bmp: Bitmap, r: Rect): Bitmap {
+        val pad = 6
+        val l = (r.left - pad).coerceIn(0, bmp.width - 1)
+        val t = (r.top - pad).coerceIn(0, bmp.height - 1)
+        val w = (r.right + pad).coerceIn(l + 1, bmp.width) - l
+        val h = (r.bottom + pad).coerceIn(t + 1, bmp.height) - t
+        return Bitmap.createBitmap(bmp, l, t, w, h)
+    }
+
+    private fun meaningful(text: String, script: Script, aiReadsImage: Boolean): Boolean {
         val letters = text.count { it.isLetter() }
+        if (script == Script.OTHER) {
+            // On-device OCR can't read this script, so its text is junk; the AI reads the picture instead.
+            return aiReadsImage && text.count { !it.isWhitespace() } >= 2
+        }
         if (letters == 0) return false
         return when (script) {
             Script.KOREAN, Script.JAPANESE, Script.CHINESE, Script.DEVANAGARI ->
@@ -312,13 +334,37 @@ class Pipeline(
 
     // ------------------------------------------------------------------ translation
 
-    private fun translate(list: List<TextBox>, gen: Int, script: Script) {
+    private fun translate(list: List<TextBox>, gen: Int, script: Script, crops: List<Bitmap>?) {
         val src = Prefs.sourceLang
         val tgt = Prefs.targetLang
+        val texts = list.map { it.source }
+        // AI is slower: show Google's answer right away (only when OCR could actually read the text),
+        // then swap in the AI's version when it arrives.
+        val preview = Prefs.engine == Engine.AI && Prefs.instantPreview && script != Script.OTHER
         pendingTranslations++
         setBusy()
+        if (preview) scope.launch {
+            val r = runCatching { hub.preview(texts, src, tgt, script) }.getOrNull() ?: return@launch
+            engine.post {
+                if (gen != generation) return@post
+                var changed = false
+                list.forEachIndexed { i, b ->
+                    val t = r.getOrNull(i).orEmpty().trim()
+                    if (!b.final && b in boxes && t.isNotEmpty() && norm(t) != norm(b.source)) {
+                        b.translation = t
+                        TextFit.fit(ctx, b, t, screenW)
+                        changed = true
+                    }
+                }
+                if (changed) push()
+            }
+        }
         scope.launch {
-            val result = runCatching { hub.translate(list.map { it.source }, src, tgt, script) }
+            val result = try {
+                runCatching { hub.translate(texts, src, tgt, script, crops) }
+            } finally {
+                crops?.forEach { it.recycle() }
+            }
             if (result.exceptionOrNull() is CancellationException) return@launch
             engine.post {
                 pendingTranslations--
@@ -326,15 +372,18 @@ class Pipeline(
                     result.onSuccess { tr ->
                         list.forEachIndexed { i, b ->
                             val t = tr.getOrNull(i).orEmpty().trim()
+                            b.final = true
                             if (t.isEmpty() || norm(t) == norm(b.source)) {
-                                boxes.remove(b)
+                                if (b.layout == null) boxes.remove(b)   // keep a preview if we already show one
                             } else {
                                 b.translation = t
                                 TextFit.fit(ctx, b, t, screenW)
                             }
                         }
                     }.onFailure { e ->
-                        boxes.removeAll(list.toSet())
+                        // Keep boxes that already show a preview; drop the rest so they're retried.
+                        boxes.removeAll(list.filter { it.layout == null }.toSet())
+                        list.forEach { it.final = true }
                         report(e)
                         dirty = true
                         scheduleCheck(2500)

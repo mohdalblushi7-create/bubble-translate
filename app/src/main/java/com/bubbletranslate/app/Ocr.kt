@@ -35,7 +35,7 @@ class OcrEngine {
 
     @Volatile
     private var autoScript: Script? = null
-    private var passes = 0
+    private var misses = 0
 
     private fun client(s: Script): TextRecognizer = synchronized(clients) {
         clients.getOrPut(s) {
@@ -51,7 +51,16 @@ class OcrEngine {
 
     fun resetAuto() {
         autoScript = null
-        passes = 0
+        misses = 0
+    }
+
+    /** Loads the OCR model in the background so the first real scan isn't slow. */
+    suspend fun warmUp(source: Lang) {
+        val tiny = Bitmap.createBitmap(64, 64, Bitmap.Config.ARGB_8888)
+        val scripts = if (source.code == "auto") listOf(Script.KOREAN, Script.JAPANESE, Script.CHINESE, Script.LATIN)
+        else listOf(if (source.script == Script.OTHER) Script.LATIN else source.script)
+        scripts.forEach { runCatching { client(it).process(InputImage.fromBitmap(tiny, 0)).await() } }
+        tiny.recycle()
     }
 
     fun close() = synchronized(clients) {
@@ -62,19 +71,26 @@ class OcrEngine {
     suspend fun recognize(bmp: Bitmap, source: Lang): OcrResult = coroutineScope {
         val image = InputImage.fromBitmap(bmp, 0)
 
-        if (source.code != "auto" && source.script != Script.OTHER) {
+        if (source.code != "auto") {
+            if (source.script == Script.OTHER) {
+                // No on-device reader for this script (Arabic, Thai, Cyrillic...): use the Latin model only to
+                // find where the text is. The AI then reads each bubble picture itself.
+                val t = client(Script.LATIN).process(image).await()
+                return@coroutineScope OcrResult(toBlocks(t, Script.OTHER), Script.OTHER)
+            }
             val t = client(source.script).process(image).await()
             return@coroutineScope OcrResult(toBlocks(t, source.script), source.script)
         }
 
-        passes++
         val current = autoScript
-        if (current != null && passes % 20 != 0) {
+        if (current != null) {
             val t = client(current).process(image).await()
             val native = Languages.nativeCount(t.text, current)
             val looksRight = current == Script.LATIN || native >= 2 || t.text.length < 6
-            if (looksRight) return@coroutineScope OcrResult(toBlocks(t, current), current)
-            // Lots of text but none in the expected script -> probe again below.
+            misses = if (looksRight) 0 else misses + 1
+            // Only re-detect the language after a few frames clearly in another script (keeps every scan to 1 pass).
+            if (misses < 3) return@coroutineScope OcrResult(toBlocks(t, current), current)
+            misses = 0
         }
 
         val ko = async { client(Script.KOREAN).process(image).await() }
@@ -87,13 +103,20 @@ class OcrEngine {
         val kana = j.text.count(Languages::isKana)
         val han = c.text.count(Languages::isHan)
 
-        val (script, text) = when {
-            hangul >= 2 && hangul >= kana -> Script.KOREAN to k
-            kana >= 2 -> Script.JAPANESE to j
-            han >= 2 -> Script.CHINESE to c
-            else -> Script.LATIN to j
+        val script = when {
+            hangul >= 2 && hangul >= kana -> Script.KOREAN
+            kana >= 2 -> Script.JAPANESE
+            han >= 2 -> Script.CHINESE
+            else -> Script.LATIN
         }
         if (hangul + kana + han >= 2 || j.text.length >= 12) autoScript = script
+        val text = when (script) {
+            Script.KOREAN -> k
+            Script.JAPANESE -> j
+            Script.CHINESE -> c
+            // Latin pages (Vietnamese, Spanish, English...): the dedicated Latin model keeps accents far better.
+            else -> client(Script.LATIN).process(image).await()
+        }
         OcrResult(toBlocks(text, script), script)
     }
 

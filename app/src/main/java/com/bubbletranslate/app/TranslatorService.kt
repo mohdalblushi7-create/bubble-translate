@@ -65,7 +65,7 @@ class TranslatorService : Service() {
 
     private val prefListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         when (key) {
-            "src", "tgt", "engine", "provider", "ai_vision", "style", "text_scale" ->
+            "src", "tgt", "engine", "provider", "ai_vision", "ai_images", "style", "text_scale" ->
                 engine.post { pipeline.settingsChanged() }
             "a11y_overlay" -> overlay.ensureHost()
             else -> if (key != null && (key.startsWith("model_") || key == "custom_url")) engine.post { pipeline.settingsChanged() }
@@ -81,7 +81,10 @@ class TranslatorService : Service() {
         engineThread = HandlerThread("bt-engine").apply { start() }
         engine = Handler(engineThread.looper)
         overlay = OverlayController(this)
-        button = FloatingButton(this) { toggleActive() }
+        button = FloatingButton(this) {
+            toggleActive()
+            android.widget.Toast.makeText(this, if (_active.value) "Translation ON" else "Translation paused", android.widget.Toast.LENGTH_SHORT).show()
+        }
         pipeline = Pipeline(this, engine, overlay, button)
         OverlayA11yService.onChange = { main.post { if (_running.value) overlay.ensureHost() } }
         Prefs.register(prefListener)

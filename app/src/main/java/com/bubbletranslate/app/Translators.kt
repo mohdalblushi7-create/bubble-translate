@@ -55,35 +55,76 @@ data class VisionItem(val rect: Rect, val text: String, val translation: String)
 class TranslatorHub {
     private val cache = LruCache<String, String>(3000)
     private val google = GoogleFreeTranslator()
+    private val deepl = DeepLTranslator()
     private val offline = MlKitTranslator()
     private val ai = AiTranslator()
     private val recent = ArrayDeque<Pair<String, String>>()
 
-    suspend fun translate(texts: List<String>, src: String, tgt: String, script: Script): List<String> {
+    /** Whether this request will send bubble pictures to the AI (needs crops from the caller). */
+    val wantsImages: Boolean get() = Prefs.engine == Engine.AI && Prefs.aiReadImages
+
+    /**
+     * Translates [texts] (OCR output). When [crops] is given and the AI engine is set to read images,
+     * the AI reads each bubble picture itself - this fixes OCR mistakes such as lost Vietnamese accents.
+     */
+    suspend fun translate(
+        texts: List<String>, src: String, tgt: String, script: Script, crops: List<Bitmap>? = null,
+    ): List<String> {
         val engine = Prefs.engine
+        val useImages = engine == Engine.AI && Prefs.aiReadImages && crops != null && crops.size == texts.size
         val tag = when (engine) {
-            Engine.AI -> "AI:${Prefs.aiProvider}:${Prefs.model(Prefs.aiProvider)}"
+            Engine.AI -> "AI:${Prefs.aiProvider}:${Prefs.model(Prefs.aiProvider)}:$useImages"
             else -> engine.name
         }
-        val prefix = "$tag|$src|$tgt|"
+        val hinted = hint(src, script)
+        return cached("$tag|$hinted|$tgt|", texts) { idx ->
+            val req = idx.map { texts[it] }
+            when (engine) {
+                Engine.GOOGLE -> google.translate(req, hinted, tgt)
+                Engine.DEEPL -> deepl.translate(req, hinted, tgt)
+                Engine.OFFLINE -> offline.translate(req, src, tgt, script)
+                Engine.AI -> if (useImages) ai.translateImages(idx.map { crops!![it] }, req, hinted, tgt, recentSnapshot())
+                else ai.translate(req, hinted, tgt, recentSnapshot())
+            }
+        }
+    }
+
+    /** Fast Google result shown while a slower AI answer is on its way. */
+    suspend fun preview(texts: List<String>, src: String, tgt: String, script: Script): List<String> {
+        val hinted = hint(src, script)
+        return cached("GOOGLE|$hinted|$tgt|", texts, rememberLines = false) { idx -> google.translate(idx.map { texts[it] }, hinted, tgt) }
+    }
+
+    /** Opens the HTTPS connections ahead of time so the first translation isn't slowed by TLS setup. */
+    suspend fun prewarm() = withContext(Dispatchers.IO) {
+        val hosts = mutableListOf("https://translate.googleapis.com/")
+        if (Prefs.engine == Engine.DEEPL) hosts += "https://api-free.deepl.com/"
+        if (Prefs.engine == Engine.AI) hosts += when (Prefs.aiProvider) {
+            AiProvider.GEMINI -> "https://generativelanguage.googleapis.com/"
+            AiProvider.OPENAI -> "https://api.openai.com/"
+            AiProvider.CLAUDE -> "https://api.anthropic.com/"
+            AiProvider.CUSTOM -> Prefs.customUrl
+        }
+        hosts.forEach { h -> runCatching { Http.client.newCall(Request.Builder().url(h).head().build()).execute().close() } }
+    }
+
+    // If the user picked Auto but OCR already knows the script, tell the translator: more accurate.
+    private fun hint(src: String, script: Script) = if (src == "auto") Languages.googleCodeForScript(script) ?: src else src
+
+    private suspend fun cached(
+        prefix: String, texts: List<String>, rememberLines: Boolean = true, fetch: suspend (List<Int>) -> List<String>,
+    ): List<String> {
         val out = arrayOfNulls<String>(texts.size)
         val missing = ArrayList<Int>()
         texts.forEachIndexed { i, t -> val c = cache.get(prefix + t); if (c != null) out[i] = c else missing += i }
         if (missing.isNotEmpty()) {
-            val req = missing.map { texts[it] }
-            // If the user picked Auto but OCR already knows the script, tell the translator: more accurate.
-            val hinted = if (src == "auto") Languages.googleCodeForScript(script) ?: src else src
-            val res = when (engine) {
-                Engine.GOOGLE -> google.translate(req, hinted, tgt)
-                Engine.OFFLINE -> offline.translate(req, src, tgt, script)
-                Engine.AI -> ai.translate(req, hinted, tgt, recentSnapshot())
-            }
+            val res = fetch(missing)
             missing.forEachIndexed { k, i ->
                 val v = res.getOrNull(k)?.trim().orEmpty()
                 out[i] = v
                 if (v.isNotEmpty()) {
                     cache.put(prefix + texts[i], v)
-                    remember(texts[i], v)
+                    if (rememberLines) remember(texts[i], v)
                 }
             }
         }
@@ -126,6 +167,35 @@ class GoogleFreeTranslator {
         for (i in 0 until seg.length()) sb.append(seg.optJSONArray(i)?.optString(0).orEmpty())
         return sb.toString()
     }
+}
+
+/** DeepL API (free key: 500,000 characters a month). Very natural translations. */
+class DeepLTranslator {
+    private fun target(c: String) = when (c) {
+        "en" -> "EN-US"
+        "pt" -> "PT-BR"
+        "zh-CN" -> "ZH-HANS"
+        "zh-TW" -> "ZH-HANT"
+        else -> c.substringBefore('-').uppercase()
+    }
+
+    suspend fun translate(texts: List<String>, src: String, tgt: String): List<String> = withContext(Dispatchers.IO) {
+        val key = Prefs.deeplKey
+        if (key.isBlank()) throw IOException("Add your DeepL API key in Bubble Translate")
+        val host = if (key.endsWith(":fx")) "https://api-free.deepl.com" else "https://api.deepl.com"
+        val body = JSONObject().put("text", JSONArray(texts)).put("target_lang", target(tgt))
+        if (src != "auto") body.put("source_lang", src.substringBefore('-').uppercase())
+        val res = JSONObject(
+            Http.execute(
+                Request.Builder().url("$host/v2/translate").header("Authorization", "DeepL-Auth-Key $key")
+                    .post(body.toString().toRequestBody(Http.JSON)).build()
+            )
+        )
+        val arr = res.optJSONArray("translations") ?: JSONArray()
+        (0 until texts.size).map { arr.optJSONObject(it)?.optString("text").orEmpty() }
+    }
+
+    suspend fun test(tgt: String): String = translate(listOf("Lâu rồi không gặp! Dạo này cậu thế nào?"), "auto", tgt).first()
 }
 
 /** On-device ML Kit translation: works offline, models (~30 MB/language) download on first use. */
@@ -194,6 +264,39 @@ class AiTranslator {
         parseList(content, texts.size)
     }
 
+    /** Each bubble is sent as a small picture so the AI reads the text itself (accents, odd fonts, vertical text). */
+    suspend fun translateImages(
+        crops: List<Bitmap>, ocr: List<String>, src: String, tgt: String, recent: List<Pair<String, String>>,
+    ): List<String> = withContext(Dispatchers.IO) {
+        val p = Prefs.aiProvider
+        val key = Prefs.apiKey(p)
+        if (key.isBlank() && p != AiProvider.CUSTOM) throw IOException("Add your ${p.label} API key in Bubble Translate")
+        val images = crops.map { jpeg(it, 512, 85) }
+        val sb = StringBuilder()
+        sb.append("There are ").append(crops.size).append(" images, one per speech bubble or caption from a comic. ")
+            .append("Read the text in each image exactly (source language: ")
+            .append(langName(src, "detect it")).append("), then translate it into ")
+            .append(langName(tgt, "English")).append(". An unreliable OCR guess is given for each image; trust the image over the guess.\n")
+        ocr.forEachIndexed { i, t -> sb.append("Image ").append(i + 1).append(" OCR guess: ").append(t).append('\n') }
+        if (recent.isNotEmpty()) {
+            sb.append("Recently translated lines, for consistency of names and tone:\n")
+            recent.forEach { (s, t) -> sb.append(s).append(" => ").append(t).append('\n') }
+        }
+        sb.append("Return a JSON object {\"t\": [...]} with exactly ").append(crops.size)
+            .append(" translations, in image order. Use \"\" for an image with no readable text.")
+        val content = chat(p, key, SYSTEM, sb.toString(), images)
+        parseList(content, crops.size)
+    }
+
+    private fun jpeg(bmp: Bitmap, maxSide: Int, q: Int): String {
+        val scale = minOf(1f, maxSide.toFloat() / maxOf(bmp.width, bmp.height))
+        val small = if (scale < 1f) Bitmap.createScaledBitmap(bmp, (bmp.width * scale).toInt().coerceAtLeast(1), (bmp.height * scale).toInt().coerceAtLeast(1), true) else bmp
+        val bos = ByteArrayOutputStream()
+        small.compress(Bitmap.CompressFormat.JPEG, q, bos)
+        if (small !== bmp) small.recycle()
+        return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP)
+    }
+
     suspend fun vision(bmp: Bitmap, src: String, tgt: String): List<VisionItem> = withContext(Dispatchers.IO) {
         val key = Prefs.apiKey(AiProvider.GEMINI)
         if (key.isBlank()) throw IOException("Add your Gemini API key in Bubble Translate")
@@ -210,7 +313,7 @@ class AiTranslator {
             "Source language: ${langName(src, "auto-detect")}. Translate each item into ${langName(tgt, "English")}, " +
             "natural and concise. Return JSON {\"items\":[{\"box_2d\":[ymin,xmin,ymax,xmax],\"text\":\"original\",\"tr\":\"translation\"}]} " +
             "where box_2d tightly bounds the original text, normalized to 0-1000."
-        val content = gemini(key, Prefs.model(AiProvider.GEMINI), SYSTEM_VISION, prompt, b64)
+        val content = gemini(key, Prefs.model(AiProvider.GEMINI), SYSTEM_VISION, prompt, listOf(b64))
         val obj = JSONObject(content.substring(content.indexOf('{'), content.lastIndexOf('}') + 1))
         val arr = obj.optJSONArray("items") ?: JSONArray()
         val out = ArrayList<VisionItem>()
@@ -230,24 +333,25 @@ class AiTranslator {
 
     /** Quick check used by the "Test" button. */
     suspend fun test(tgt: String): String =
-        translate(listOf("오랜만이야! 잘 지냈어?"), "auto", tgt, emptyList()).firstOrNull().orEmpty()
+        translate(listOf("Lâu rồi không gặp! Dạo này cậu thế nào?"), "auto", tgt, emptyList()).firstOrNull().orEmpty()
 
-    private fun chat(p: AiProvider, key: String, system: String, user: String, imageB64: String?): String = when (p) {
-        AiProvider.GEMINI -> gemini(key, Prefs.model(p), system, user, imageB64)
-        AiProvider.OPENAI -> openAi("https://api.openai.com/v1", key, Prefs.model(p), system, user, jsonMode = true)
-        AiProvider.CUSTOM -> openAi(Prefs.customUrl.trimEnd('/'), key, Prefs.model(p), system, user, jsonMode = false)
-        AiProvider.CLAUDE -> claude(key, Prefs.model(p), system, user)
+    private fun chat(p: AiProvider, key: String, system: String, user: String, images: List<String>?): String = when (p) {
+        AiProvider.GEMINI -> gemini(key, Prefs.model(p), system, user, images)
+        AiProvider.OPENAI -> openAi("https://api.openai.com/v1", key, Prefs.model(p), system, user, jsonMode = true, images = images)
+        AiProvider.CUSTOM -> openAi(Prefs.customUrl.trimEnd('/'), key, Prefs.model(p), system, user, jsonMode = false, images = images)
+        AiProvider.CLAUDE -> claude(key, Prefs.model(p), system, user, images)
     }
 
-    private fun gemini(key: String, model: String, system: String, user: String, imageB64: String?): String {
+    private fun gemini(key: String, model: String, system: String, user: String, images: List<String>?): String {
         val parts = JSONArray()
-        if (imageB64 != null) {
-            parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", imageB64)))
+        images?.forEachIndexed { i, img ->
+            if (images.size > 1) parts.put(JSONObject().put("text", "Image ${i + 1}:"))
+            parts.put(JSONObject().put("inline_data", JSONObject().put("mime_type", "image/jpeg").put("data", img)))
         }
         parts.put(JSONObject().put("text", user))
         val gen = JSONObject().put("temperature", 0.2).put("responseMimeType", "application/json")
         // Disable "thinking" on Flash models: translation doesn't need it and it adds seconds of latency.
-        if (model.startsWith("gemini-2.5-flash")) gen.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
+        if (model.removePrefix("models/").startsWith("gemini-2.5-flash")) gen.put("thinkingConfig", JSONObject().put("thinkingBudget", 0))
         val body = JSONObject()
             .put("systemInstruction", JSONObject().put("parts", JSONArray().put(JSONObject().put("text", system))))
             .put("contents", JSONArray().put(JSONObject().put("role", "user").put("parts", parts)))
@@ -268,13 +372,22 @@ class AiTranslator {
         return sb.toString()
     }
 
-    private fun openAi(base: String, key: String, model: String, system: String, user: String, jsonMode: Boolean): String {
+    private fun openAi(
+        base: String, key: String, model: String, system: String, user: String, jsonMode: Boolean, images: List<String>? = null,
+    ): String {
+        val userContent: Any = if (images.isNullOrEmpty()) user else JSONArray().apply {
+            images.forEachIndexed { i, img ->
+                put(JSONObject().put("type", "text").put("text", "Image ${i + 1}:"))
+                put(JSONObject().put("type", "image_url").put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$img").put("detail", "low")))
+            }
+            put(JSONObject().put("type", "text").put("text", user))
+        }
         val body = JSONObject()
             .put("model", model)
             .put(
                 "messages", JSONArray()
                     .put(JSONObject().put("role", "system").put("content", system))
-                    .put(JSONObject().put("role", "user").put("content", user))
+                    .put(JSONObject().put("role", "user").put("content", userContent))
             )
         if (jsonMode) body.put("response_format", JSONObject().put("type", "json_object"))
         val rb = Request.Builder().url("$base/chat/completions").post(body.toString().toRequestBody(Http.JSON))
@@ -284,12 +397,23 @@ class AiTranslator {
             ?: throw IOException("Empty answer from $model")
     }
 
-    private fun claude(key: String, model: String, system: String, user: String): String {
+    private fun claude(key: String, model: String, system: String, user: String, images: List<String>? = null): String {
+        val userContent: Any = if (images.isNullOrEmpty()) user else JSONArray().apply {
+            images.forEachIndexed { i, img ->
+                put(JSONObject().put("type", "text").put("text", "Image ${i + 1}:"))
+                put(
+                    JSONObject().put("type", "image").put(
+                        "source", JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", img)
+                    )
+                )
+            }
+            put(JSONObject().put("type", "text").put("text", user))
+        }
         val body = JSONObject()
             .put("model", model)
             .put("max_tokens", 2048)
             .put("system", system)
-            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", user)))
+            .put("messages", JSONArray().put(JSONObject().put("role", "user").put("content", userContent)))
         val req = Request.Builder()
             .url("https://api.anthropic.com/v1/messages")
             .header("x-api-key", key)
